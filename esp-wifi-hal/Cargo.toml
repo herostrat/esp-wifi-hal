@@ -11,7 +11,14 @@ repository = "https://github.com/esp32-open-mac/esp-wifi-hal"
 
 [dependencies]
 esp-hal = { version = "1.1.1", features = ["unstable"] }
-esp-phy = "0.2.0"
+# PHY provider facade (default `vendor-phy`). Optional so the `open-phy`
+# provider can be selected instead; every feature forwarding below uses
+# `esp-phy?/...`.
+esp-phy = { version = "0.2.0", optional = true }
+# `strict` is deliberately NOT enabled here: it is a test/CI opt-in (it turns
+# unimplemented catalog stubs into panics). Tests enable it in esp-phy-open.
+esp-phy-open = { path = "../../esp-phy-open", optional = true, features = ["ffi"] }
+esp-coex-open = { path = "../../esp-coex-open", optional = true }
 esp-sync = "0.2.1"
 
 esp32 = { version = "=0.40.2", optional = true, features = [
@@ -20,25 +27,31 @@ esp32 = { version = "=0.40.2", optional = true, features = [
 esp32s2 = { version = "=0.31.2", optional = true, features = [
   "critical-section",
 ] }
+esp32s3 = { path = "../../esp-pacs/esp32s3", optional = true, features = [
+  "critical-section",
+] }
 
 esp-wifi-sys-esp32 = { version = "=0.2.0", optional = true }
 esp-wifi-sys-esp32s2 = { version = "=0.2.0", optional = true }
+# `default-features = false` does not remove the default PHY/PP link
+# directives from this registry crate: 0.2.0 has no `phy`/`pp` features
+# (`default = []`) and its build script always emits them. Both provider paths
+# therefore see the same registry crate; the `vendor-phy` path also gets its
+# provider through esp-phy.
+esp-wifi-sys-esp32s3 = { version = "=0.2.0", optional = true, default-features = false }
 
 # Embassy dependencies
 embassy-futures = "0.1.2"
 embassy-sync = "0.8.0"
 embassy-time = "0.5.0"
 
-static_cell = { version = "2.1.1" }
 macro-bits = "0.1.5"
-portable-atomic = { version = "1.13.1", default-features = false }
+portable-atomic = { version = "1.13.1", default-features = false, features = ["fallback"] }
 defmt-or-log = { version = "0.2.3", default-features = false }
 defmt = { version = "1.0.1", optional = true }
-bitfield-struct = "0.13.0"
 log = { version = "0.4.28", optional = true }
 critical-section = "1.2.0"
-num = { version = "0.4.3", default-features = false }
-esp-wifi-rates = { version = "0.1.0" }
+esp-wifi-rates = { path = "../esp-wifi-rates", version = "0.1.0" }
 
 [profile.dev]
 # Rust debug is too slow.
@@ -55,27 +68,69 @@ opt-level = 's'
 overflow-checks = false
 
 [features]
+# `vendor-phy` stays the default provider; `open-phy` selects `esp-phy-open`.
+# Exactly one of the two must be chosen.
+# `vendor-phy` does not name esp-wifi-sys features on purpose: esp-phy's own
+# dependency enables that crate's default features, while the declaration
+# above has `default-features = false` for the `open-phy` path. Downstream
+# roots and examples resolve the same registry crate.
+default = ["vendor-phy"]
+vendor-phy = ["dep:esp-phy"]
+# Opt-in open PHY: selects `esp-phy-open` instead of esp-phy and the S3 sys
+# copy configured for that provider. ESP32/S2 use `vendor-phy` only:
+# `open-phy` implies `esp32s3`, and `open-phy` plus another chip feature is
+# already rejected by build.rs ("exactly one chip"). The adapter in
+# `phy_adapter` supplies `enable_phy`/`OpenPhyGuard`; `libpp-stub` (or another
+# adapter) owns `hal_init` in this configuration. `ffi` comes from the
+# dependency declaration above, not from this feature list.
+open-phy = ["esp32s3", "dep:esp-phy-open", "esp-phy-open/esp32s3"]
+
 esp32 = [
   "dep:esp32",
   "esp-hal/esp32",
   "esp-wifi-sys-esp32",
-  "esp-phy/esp32",
+  "esp-phy?/esp32",
   "esp-sync/esp32",
 ]
 esp32s2 = [
   "dep:esp32s2",
   "esp-hal/esp32s2",
   "esp-wifi-sys-esp32s2",
-  "esp-phy/esp32s2",
+  "esp-phy?/esp32s2",
   "esp-sync/esp32s2",
 ]
+esp32s3 = [
+  "dep:esp32s3",
+  "esp-hal/esp32s3",
+  "dep:esp-wifi-sys-esp32s3",
+  "esp-phy?/esp32s3",
+  "esp-sync/esp32s3",
+]
+# Opt-in, ESP32-S3 only: use the Rust `hal_init` implementation in
+# `mac_init*` (see `ffi.rs`). `libpp-stub` requires `open-phy`; combining it
+# with `vendor-phy` mixes the two PHY providers and is rejected by a
+# `compile_error!` in `lib.rs`; `libpp-stub` without any provider trips the
+# exactly-one-provider gate there.
+libpp-stub = ["dep:esp-phy-open", "esp-phy-open/esp32s3"]
+# Opt-in, ESP32-S3 only: select the open coexistence implementation in the
+# `_coex_*` OSI table and `hal_init` PTI lookups (see `ffi.rs`).
+coex-open = ["esp32s3", "dep:esp-coex-open", "esp-coex-open/esp32s3"]
 
 defmt = [
   "dep:defmt",
   "defmt-or-log/defmt",
-  "esp-phy/defmt",
+  "esp-phy?/defmt",
   "esp-sync/defmt",
   "esp-wifi-rates/defmt",
 ]
-log = ["dep:log", "defmt-or-log/log", "esp-phy/log-04", "esp-sync/log-04"]
+log = ["dep:log", "defmt-or-log/log", "esp-phy?/log-04", "esp-sync/log-04"]
 critical_section = []
+
+[patch.crates-io]
+# Use the esp-hal submodule and its sibling crates.
+esp-hal = { path = "../../esp-hal/esp-hal" }
+esp-hal-procmacros = { path = "../../esp-hal/esp-hal-procmacros" }
+esp-config = { path = "../../esp-hal/esp-config" }
+esp-metadata-generated = { path = "../../esp-hal/esp-metadata-generated" }
+esp-rom-sys = { path = "../../esp-hal/esp-rom-sys" }
+esp-sync = { path = "../../esp-hal/esp-sync" }

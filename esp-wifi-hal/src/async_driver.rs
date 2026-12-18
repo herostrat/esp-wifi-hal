@@ -1,4 +1,4 @@
-use core::{cell::RefCell, future::Future, ops::RangeInclusive, pin::Pin};
+use core::{cell::RefCell, future::Future, marker::PhantomPinned, ops::RangeInclusive, pin::Pin};
 use portable_atomic::{AtomicU8, AtomicU16, Ordering};
 
 use crate::{
@@ -82,6 +82,21 @@ const RX_BUFFER_SIZE: usize = 1600;
 /// Resources for the Wi-Fi peripheral.
 ///
 /// `BUFFER_COUNT` has to be at least 2.
+///
+/// # Pinning
+///
+/// Once initialized, the DMA list stores pointers into `buffer_slab` and a `'static`
+/// reference to `ll_driver`. Both are only valid while this value stays at the same
+/// address. The struct is therefore `!Unpin` ([PhantomPinned]) and [WiFiResources::init]
+/// (and [WiFi::new]) only accept a `Pin<&mut Self>`: safe code cannot move it after it was
+/// pinned. Before initialization it may be moved freely, for example into a `StaticCell`.
+///
+/// # Drop order
+///
+/// Fields are dropped in declaration order. `dma_list` therefore drops before `ll_driver`,
+/// which is required because `DmaList`'s `Drop` calls [LowLevelDriver::stop_rx].
+/// `buffer_slab` drops first; that is fine because `DmaList`'s `Drop` only performs MMIO and
+/// never touches the descriptors.
 pub struct WiFiResources<const BUFFER_COUNT: usize> {
     /// Slab of DMA buffers and descriptors.
     buffer_slab: DmaBufferSlab<BUFFER_COUNT, RX_BUFFER_SIZE>,
@@ -91,7 +106,35 @@ pub struct WiFiResources<const BUFFER_COUNT: usize> {
     ll_driver: Option<LowLevelDriver>,
     /// DMA descriptors for all TX slots.
     tx_dma_descriptors: Option<[DmaDescriptor; 5]>,
+    /// Makes the struct `!Unpin`; see the pinning section above. Zero-sized and has no
+    /// drop glue, so it does not affect the drop order of the other fields.
+    _pin: PhantomPinned,
 }
+
+/// Extends the lifetime of a reference to the LL driver to `'static`.
+///
+/// [DmaList] needs a reference to the LL driver, which lives in the same [WiFiResources]
+/// instance as the list itself. Storing the real lifetime would make the struct
+/// self-referential, so the reference is extended to `'static` and contained instead: it is
+/// only stored in `WiFiResources::dma_list`, and every use of that list goes through the
+/// `Pin<&'res mut WiFiResources>` borrow taken in [WiFi::new], which is the actual lifetime
+/// bound.
+///
+/// # Safety
+///
+/// `driver` must be a field of a [WiFiResources] instance that outlives every use of the
+/// returned reference and that stays pinned until it is dropped (`WiFiResources` is
+/// `!Unpin` and is only initialized through a `Pin<&mut Self>`, so its address cannot
+/// change afterwards). The result must only be stored inside that same instance
+/// (currently only in `WiFiResources::dma_list`) and must never be handed to callers or
+/// moved out.
+unsafe fn extend_static(driver: &LowLevelDriver) -> &'static LowLevelDriver {
+    // SAFETY: The caller guarantees that `driver` outlives all uses of the result and is
+    // pinned in place. The lifetime is erased; the referenced driver itself is not moved or
+    // modified.
+    unsafe { core::mem::transmute::<&LowLevelDriver, &'static LowLevelDriver>(driver) }
+}
+
 impl<const BUFFER_COUNT: usize> WiFiResources<BUFFER_COUNT> {
     /// Create new DMA resources.
     pub const fn new() -> Self {
@@ -101,37 +144,47 @@ impl<const BUFFER_COUNT: usize> WiFiResources<BUFFER_COUNT> {
             dma_list: None,
             ll_driver: None,
             tx_dma_descriptors: None,
+            _pin: PhantomPinned,
         }
     }
     /// Initialize the DMA resources.
     ///
-    /// SAFETY:
-    /// You must ensure, that this is only called once, and that everything that is returned is
-    /// used only while the resources are still alive.
+    /// # Safety
+    ///
+    /// This must be called at most once per instance. In practice the `WIFI` peripheral
+    /// token, which [LowLevelDriver::new] consumes, enforces that. The `Pin` guarantees that
+    /// the resources cannot be moved again until they are dropped. The returned references
+    /// must not be used after this instance is dropped: the DMA list internally holds a
+    /// `'static` reference to the LL driver (see [extend_static]).
     pub(crate) unsafe fn init(
-        &mut self,
+        self: Pin<&mut Self>,
         ll_driver: LowLevelDriver,
     ) -> (
         &blocking_mutex::Mutex<DefaultRawMutex, RefCell<DmaList>>,
         &LowLevelDriver,
         &mut [DmaDescriptor; 5],
     ) {
-        let (base_ptr, last_ptr) = unsafe { self.buffer_slab.init() };
-        let ll_driver = self.ll_driver.insert(ll_driver);
-        // # Safety
-        // The DMA list is guaranteed to have the same lifetime as the LL driver, since they're
-        // both contained in the [WiFiResources] struct, so they'll have the same lifetime.
-        // This just avoids self referential structs.
-        let dma_list = self
+        // SAFETY: We never move out of `self`; we only initialize its fields in place. The
+        // value is `!Unpin` and stays pinned for the rest of its life.
+        let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: `this` is exclusively borrowed and the slab is only initialized once per
+        // `init` call; the descriptors stay valid because `this` is pinned in place.
+        let (base_ptr, last_ptr) = unsafe { this.buffer_slab.init() };
+        let ll_driver = this.ll_driver.insert(ll_driver);
+        // The DMA list is only reachable through the pinned borrow taken here, and both it
+        // and the driver are fields of `this`, so the `'static` extension below cannot
+        // outlive the pinned instance (see `extend_static`).
+        let dma_list = this
             .dma_list
             .insert(blocking_mutex::Mutex::new(RefCell::new(DmaList::new(
                 base_ptr,
                 last_ptr,
-                unsafe {
-                    core::mem::transmute::<&LowLevelDriver, &'static LowLevelDriver>(ll_driver)
-                },
+                // SAFETY: `ll_driver` is a field of `this`, and `dma_list` (which stores the
+                // reference) is a field of the same pinned instance. Nothing can move,
+                // drop or reborrow the instance while the returned references are alive.
+                unsafe { extend_static(ll_driver) },
             ))));
-        let tx_dma_descriptors = self.tx_dma_descriptors.insert([DmaDescriptor::EMPTY; 5]);
+        let tx_dma_descriptors = this.tx_dma_descriptors.insert([DmaDescriptor::EMPTY; 5]);
         (dma_list, ll_driver, tx_dma_descriptors)
     }
 }
@@ -201,8 +254,7 @@ pub trait ChannelControl: HasLowLevelDriver {
     ///
     /// NOTE: This uses the proprietary blob.
     ///
-    /// It also accepts channel 14, which is only allowed in Japan with the DSSS PHY. However, the
-    /// word "allowed" is used very deliberately here. Make of that what you will...
+    /// It also accepts channel 14, which is only allowed in Japan with the DSSS PHY.
     fn set_channel(&mut self, channel_number: u8) -> Result<(), InvalidChannelError> {
         if !(1..=14).contains(&channel_number) {
             return Err(InvalidChannelError);
@@ -236,9 +288,6 @@ pub trait CryptoControl: HasLowLevelDriver {
         address: [u8; 6],
         cipher_parameters: CipherParameters<'_>,
     ) -> Result<(), CryptoError> {
-        // If anyone wonders about all of the asserts here, I got bored and optimized the shit out
-        // of this function. Sadly the compiler still fails to prove some other stuff.
-
         let key = cipher_parameters.key();
 
         let ll_driver = unsafe { self.ll_driver_ref() };
@@ -253,14 +302,19 @@ pub trait CryptoControl: HasLowLevelDriver {
             return Err(CryptoError::MulticastBitSet);
         }
 
+        // The key-entry logic derives the pairwise/group bits from the
+        // algorithm and the key slot index, not from a caller supplied key
+        // type: WEP sets both bits, every other algorithm sets group for slots
+        // below `GROUP_KEY_SLOT_COUNT` and pairwise for all other slots.
+        let slot_type = cipher_parameters.key_slot_type(key_slot);
         ll_driver.set_key_slot_parameters(
             key_slot,
             &KeySlotParameters {
                 address,
                 key_id,
                 interface: interface as u8,
-                pairwise: cipher_parameters.is_pairwise(),
-                group: cipher_parameters.is_group(),
+                pairwise: slot_type.pairwise,
+                group: slot_type.group,
                 algorithm: cipher_parameters.algorithm(),
                 wep_104: cipher_parameters.is_wep_104(),
             },
@@ -277,13 +331,15 @@ pub trait CryptoControl: HasLowLevelDriver {
             } else {
                 (false, false)
             };
+        // The whole INTERFACE_CRYPTO_CONTROL value is derived from the
+        // algorithm (`crypto::interface_crypto_control_value`).
         ll_driver.set_interface_crypto_parameters(
             interface,
+            cipher_parameters.algorithm(),
             protect_management_frames,
             protect_signaling_and_payload,
-            cipher_parameters.is_aead(),
         );
-        // Currently, we do not support WAPI. What a shame...
+        // WAPI/SMS4 is not supported.
         ll_driver.set_sms4_status(false);
 
         Ok(())
@@ -298,20 +354,18 @@ pub trait CryptoControl: HasLowLevelDriver {
             ll_driver.clear_key_slot(key_slot);
         })
     }
-    /// Dump the entire contents of a key slot.
+    /// Dump a key slot's metadata (address and control register).
+    ///
+    /// The key material itself is deliberately neither read from the slot
+    /// registers nor logged: a log line must never carry pairwise
+    /// key bytes into persistent log storage. Only the slot index, the
+    /// programmed address and the control bits are reported.
     fn dump_key_slot(&self, key_slot: usize) -> Result<(), OutOfBounds> {
         WiFi::validate_key_slot(key_slot)?;
 
-        let wifi = WIFI::regs();
+        let wifi = LowLevelDriver::regs_internal();
         let crypto_key_slot = wifi.crypto_key_slot(key_slot);
 
-        let mut key_bytes = [0x00u8; 32];
-        for (buffer_chunk, key_word) in key_bytes
-            .chunks_mut(4)
-            .zip(crypto_key_slot.key_value_iter())
-        {
-            buffer_chunk.copy_from_slice(key_word.read().bits().to_le_bytes().as_slice());
-        }
         let mut address = [0x00u8; 6];
         address[..4].copy_from_slice(
             crypto_key_slot
@@ -336,14 +390,14 @@ pub trait CryptoControl: HasLowLevelDriver {
         cfg_select! {
             feature = "defmt" => {
                 info!(
-                    "Key Slot: {} Address: {=[u8]:02x} Key: {=[u8]:02x} Control Reg: {:04x}",
-                    key_slot, address, key_bytes, control
+                    "Key Slot: {} Address: {=[u8]:02x} Key: [redacted] Control Reg: {:04x}",
+                    key_slot, address, control
                 );
             }
             _ => {
                 info!(
-                    "Key Slot: {} Address: {:02x?} Key: {:02x?} Control Reg: {:04x}",
-                    key_slot, address, key_bytes, control
+                    "Key Slot: {} Address: {:02x?} Key: [redacted] Control Reg: {:04x}",
+                    key_slot, address, control
                 );
             }
         }
@@ -352,7 +406,7 @@ pub trait CryptoControl: HasLowLevelDriver {
     }
     /// Dump the values of the crypto control registers.
     fn dump_crypto_config(&self) {
-        let wifi = WIFI::regs();
+        let wifi = LowLevelDriver::regs_internal();
         for (i, interface_crypto_control) in wifi
             .crypto_control()
             .interface_crypto_control_iter()
@@ -407,7 +461,7 @@ pub struct RxInterfaceController<'res> {
 impl RxInterfaceController<'_> {
     /// Specifiy whether the BSSID is checked or not.
     ///
-    /// This is used to control a special behaviour of the hardware. If the RA filter is enabled,
+    /// This controls a special behaviour of the hardware. If the RA filter is enabled,
     /// but the BSSID is disabled, it will assume that `BSSID == RA`. However setting this to
     /// `false` will stop this behaviour.
     pub fn set_filter_bssid_check(&self, enabled: bool) {
@@ -546,6 +600,21 @@ pub struct TxPlcpParameters {
     pub _ne: NonExhaustive,
 }
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Overrides for the EDCA retry limits.
+///
+/// The limits are only applied when a caller supplies them; otherwise they
+/// stay unbounded ([u8::MAX]). They are applied to the contention state used
+/// by the TX path; the RTS threshold is modelled separately as
+/// [EdcaParameters::rts_threshold].
+pub struct RetryLimits {
+    /// Maximum short retry count (SRC).
+    pub short: u8,
+    /// Maximum long retry count (LRC).
+    pub long: u8,
+}
+
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 /// Parameters to override Enhance Distributed Channel Access (EDCA) defaults.
 pub struct EdcaParameters {
@@ -555,6 +624,24 @@ pub struct EdcaParameters {
     pub contention_window_exponent_range: Option<RangeInclusive<u8>>,
     /// Override the queue default AIFSN.
     pub aifsn: Option<u8>,
+    /// Override the short/long retry limits used by the EDCA state machine.
+    ///
+    /// These correspond to the short/long retry limits. When unset, the
+    /// limits are unbounded.
+    pub retry_limits: Option<RetryLimits>,
+    /// RTS threshold in bytes, if known.
+    ///
+    /// A TX frame is classified as long (`lmacIsLongFrame`) when the sum of
+    /// the two u16 length fields of its TX descriptor (offsets `+20` and
+    /// `+22`, added as 32-bit values) is strictly greater than this
+    /// threshold. The frame class selects the EDCA backoff mask and the retry
+    /// counter that a successful transmission resets.
+    ///
+    /// `esp-hal`'s DMA descriptor does not model those length fields, so the
+    /// driver can only classify a frame when a caller supplies them through
+    /// [TxMacParameters::tx_desc_length_fields]. `None` (the default) means
+    /// the threshold is unknown and every frame is treated as short.
+    pub rts_threshold: Option<u16>,
 }
 
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -564,7 +651,21 @@ pub enum RtsStrategy {
     #[default]
     /// The driver decides when to use RTS/CTS.
     ///
-    /// Effectively, RTS/CTS get used for unicast frames only.
+    /// RTS/CTS are used for unicast frames only.
+    ///
+    /// Caveat: the `lmacIsLongFrame` classification feeds only the backoff
+    /// mask and the success reset (see [`EdcaParameters::rts_threshold`]); RTS
+    /// enable still uses the `is_unicast` test. A gated descriptor bit 8
+    /// would instead be set via `lmacIsLongFrame`, and the descriptor mapping
+    /// behind that classification is unconfirmed.
+    ///
+    /// S3 caveat: [`LowLevelDriver::set_plcp0`]'s ESP32-S3 branch discards
+    /// `wait_for_ack`/`enable_rts` because they are not inputs to the S3
+    /// PLCP0; RTS is taken from TXQ bit 8 into PLCP0 bit 27.
+    /// Because the async driver passes `TxqState::default()`, `DriverControlled`
+    /// and `Forced` have no PLCP0 effect on S3 (likewise no `wait_for_ack`
+    /// effect there). Restoring the effect requires the unconfirmed
+    /// TXQ/descriptor mapping, not a guessed parameter mapping.
     DriverControlled,
     /// Forcefully enable or disable RTS/CTS.
     Forced(bool),
@@ -599,6 +700,34 @@ pub struct TxMacParameters {
     ///
     /// Under normal circumstances, you should never have to deviate from the default here.
     pub edca_parameters: EdcaParameters,
+    /// The two u16 length fields of the TX descriptor (`+20`/`+22`), if
+    /// known.
+    ///
+    /// They are added as 32-bit values and the sum is compared with
+    /// [EdcaParameters::rts_threshold] to classify a frame as long or short
+    /// (`lmacIsLongFrame`). `esp-hal`'s DMA descriptor has no counterpart for
+    /// these fields, so the driver cannot compute them itself; a caller that
+    /// builds the descriptor can supply them here. When unset, the frame is
+    /// treated as short.
+    ///
+    /// Caveat: as in [`RtsStrategy`], the descriptor mapping behind this
+    /// classification is unconfirmed; the classification feeds only the EDCA
+    /// backoff mask and the success reset, not RTS enable.
+    pub tx_desc_length_fields: Option<(u16, u16)>,
+    /// Remaining lifetime of the MSDU in microseconds, if known.
+    ///
+    /// The 12-bit medium timeout is derived from this value
+    /// (`lifetime + descriptor lifetime - now`). The conversion is
+    /// chip-specific and modelled by [`crate::ll::medium_timeout_for`] (used
+    /// via `crate::ll::medium_timeout`): on ESP32 `max(remaining >> 10, 1)`
+    /// with 12-bit truncation, on ESP32-S3 `(remaining >> 10) & 0xfff` without
+    /// the minimum; the S3 mesh path is not modelled. The formula applies only
+    /// in the lifetime-underflow branch; otherwise the default `10` is kept.
+    /// This implementation has no separate underflow flag and applies the
+    /// formula to every `Some(remaining)`. `esp-hal`'s DMA descriptor has no
+    /// lifetime field, so only an already computed remaining value can be
+    /// supplied here; `None` keeps the default of 10.
+    pub msdu_remaining_lifetime: Option<u32>,
     /// Requires using `..Default::default()` initialization, to ensure future backwards
     /// compatibility.
     pub _ne: NonExhaustive,
@@ -620,8 +749,8 @@ impl TxQueueEndpoint<'_> {
     /// Returns the amount of retries.
     ///
     /// The buffer doesn't need to have room for an FCS, even though the hardware requires this.
-    /// This limitation is bypassed, by just adding 4 to the length passed to the hardware, since
-    /// we're 99% sure, the hardware never reads those bytes.
+    /// This limitation is bypassed by adding 4 to the length passed to the hardware; this relies
+    /// on the hardware not reading those bytes.
     /// The reason a mutable reference is required, is because for retransmissions, we need to set
     /// an extra bit in the FCS flags and may have to override the sequence number. This also
     /// means, that the buffer will be different afterwards.
@@ -629,6 +758,11 @@ impl TxQueueEndpoint<'_> {
     /// You must set a [TxErrorBehaviour], so the driver knows what to do in case of a TX error.
     /// The advantage of using this instead of bit banging a higher layer fix is, that we don't
     /// have to reacquire a TX slot every time TX fails.
+    ///
+    /// The buffer must hold at least 5 bytes (frame control, duration and
+    /// the first address byte); with
+    /// [TxMacParameters::override_seq_num] it must hold 24 bytes. Shorter
+    /// buffers fail with [TxError::BufferTooShort] instead of panicking.
     pub fn transmit<'a>(
         &'a mut self,
         interface: usize,
@@ -654,6 +788,10 @@ impl TxQueueEndpoint<'_> {
     /// frames in "real-time", since the time difference, between calling [Self::transmit_oneshot]
     /// and the hardware being configured with the frame, is very small and close to constant. The
     /// asynchronous part solely performs the waiting.
+    ///
+    /// Buffer length contract as in [Self::transmit]: shorter than 5 bytes
+    /// (24 with sequence-number override) fails with
+    /// [TxError::BufferTooShort] instead of panicking.
     pub fn transmit_oneshot<'a>(
         &'a mut self,
         interface: usize,
@@ -693,6 +831,9 @@ pub enum TxError {
     ///
     /// NOTE: This can happen, if you want to transmit a control frame, but enable
     /// [TxMacParameters::override_seq_num], since control frames do not have a sequence number.
+    /// It is also returned for buffers shorter than 5 bytes, which cannot
+    /// carry the duration field (bytes 2..4) plus the first address byte
+    /// (byte 4) that the driver reads.
     BufferTooShort,
     /// The provided key slot is disabled.
     DisabledKeySlot,
@@ -702,6 +843,9 @@ pub enum TxError {
     ///
     /// Currently this only happens, if [EdcaParameters::contention_window_exponent_range] is empty.
     InvalidEdcaParameters,
+    /// The S3 beacon queue has no known transmit-completion signal.
+    #[cfg(feature = "esp32s3")]
+    BeaconCompletionUnsupported,
 }
 /// The current sequence number tracked by the driver.
 static CURRENT_SEQUENCE_NUMBER: AtomicU16 = AtomicU16::new(0);
@@ -721,8 +865,10 @@ mod private {
             HasLowLevelDriver, RtsStrategy, TxError, TxMacParameters, TxPlcpParameters, WiFi,
         },
         dma_list::DmaList,
-        edca::EdcaContentionState,
-        ll::{HardwareTxQueue, LowLevelDriver, MacProtocolError},
+        edca::{self, EdcaContentionState},
+        ll::{
+            HardwareTxQueue, HtState, LowLevelDriver, MacProtocolError, TxqState, medium_timeout,
+        },
         prelude::TxErrorBehaviour,
         rates::TxPhyRate,
         sync::DropGuard,
@@ -747,6 +893,81 @@ mod private {
     pub(crate) struct EdcaTxParameters {
         backoff_slots: usize,
         aifsn: usize,
+        /// Remaining MSDU lifetime in microseconds; `None` keeps the default.
+        msdu_remaining_lifetime: Option<u32>,
+    }
+    /// Classify a TX frame as long or short (`lmacIsLongFrame`).
+    ///
+    /// The two u16 length fields of the TX descriptor (`+20`/`+22`, 32-bit
+    /// add) are summed and the sum compared with the RTS threshold (strict
+    /// `threshold < sum`). Neither value is modelled by the HAL, so both are
+    /// optional caller inputs; without the descriptor fields the
+    /// classification is unknown.
+    fn classify_long_frame(
+        tx_desc_length_fields: Option<(u16, u16)>,
+        rts_threshold: Option<u16>,
+    ) -> Option<bool> {
+        tx_desc_length_fields.map(|(field_20, field_22)| {
+            edca::is_long_frame(edca::lmac_frame_len_sum(field_20, field_22), rts_threshold)
+        })
+    }
+    /// Extract `(duration, is_unicast)` from an MPDU header.
+    ///
+    /// The duration lives in bytes `2..4` and the unicast/multicast bit is
+    /// bit 0 of byte 4 (first address byte). A buffer shorter than 5 bytes
+    /// cannot carry both fields and yields [`TxError::BufferTooShort`]
+    /// instead of panicking on the byte-4 read. No other minimum frame
+    /// length is imposed here: short control frames (which have no
+    /// sequence-number field) stay transmittable, and
+    /// `override_seq_num` keeps its own 24-byte requirement in
+    /// `prepare_frame_for_tx`.
+    fn tx_frame_header_params(mpdu_buf: &[u8]) -> Result<(u16, bool), TxError> {
+        let duration_bytes = mpdu_buf.get(2..4).ok_or(TxError::BufferTooShort)?;
+        let duration = u16::from_le_bytes(duration_bytes.try_into().unwrap());
+        let first_addr_byte = mpdu_buf.get(4).ok_or(TxError::BufferTooShort)?;
+        Ok((duration, first_addr_byte & 1 == 0))
+    }
+    /// Number of backoff slots for one TX attempt.
+    ///
+    /// Uses the frame-class aware mask when the frame class is known.
+    /// Otherwise it uses the short-frame entry point, which is exactly
+    /// `random_backoff_slot_count_for_frame(false)`.
+    fn backoff_slot_count(
+        contention_state: &EdcaContentionState,
+        is_long_frame: Option<bool>,
+    ) -> usize {
+        match is_long_frame {
+            Some(is_long_frame) => {
+                contention_state.random_backoff_slot_count_for_frame(is_long_frame)
+            }
+            None => contention_state.random_backoff_slot_count(),
+        }
+    }
+    /// Create the EDCA contention state for a queue, applying the retry
+    /// limit overrides from the MAC parameters.
+    ///
+    /// The [EdcaContentionState] defaults stay in effect unless
+    /// [`crate::async_driver::EdcaParameters::retry_limits`] is set. The RTS
+    /// threshold only feeds the frame classification
+    /// ([`classify_long_frame`]).
+    fn edca_contention_state(
+        mac_parameters: &TxMacParameters,
+        queue: HardwareTxQueue,
+    ) -> Option<EdcaContentionState> {
+        let HardwareTxQueue::Edcaf(edca_ac) = queue else {
+            return None;
+        };
+        let edca_parameters = &mac_parameters.edca_parameters;
+        let mut contention_state = EdcaContentionState::new(
+            edca_parameters
+                .contention_window_exponent_range
+                .clone()
+                .unwrap_or(edca_ac.default_cw_exponent_range()),
+        )?;
+        if let Some(retry_limits) = edca_parameters.retry_limits {
+            contention_state.set_retry_limits(retry_limits.short, retry_limits.long);
+        }
+        Some(contention_state)
     }
     /// Extends the low level driver with the asynchronous transmission system.
     pub trait AsyncTransmitExt: HasLowLevelDriver {
@@ -779,17 +1000,32 @@ mod private {
                 extracted_parameters.is_unicast
             };
 
+            // This 12-bit timeout is derived from the MSDU remaining lifetime
+            // (default 10). The chip-specific formula is modelled by
+            // `ll::medium_timeout_for`: ESP32 `max(remaining >> 10, 1)` then
+            // 12-bit truncation, ESP32-S3 `(remaining >> 10) & 0xfff` without
+            // the minimum; the S3 mesh path is not modelled. Caveat: the
+            // formula applies only in the lifetime-underflow branch and
+            // otherwise the default `10` is kept, while this implementation
+            // applies the formula to every `Some(remaining)`. The descriptor
+            // lifetime field (`desc[24]`) has no counterpart in `esp-hal`'s
+            // `DmaDescriptor`, so callers can only supply an already computed
+            // remaining lifetime.
             ll_driver.set_channel_access_parameters(
                 queue,
-                10,
+                medium_timeout(edca_tx_parameters.msdu_remaining_lifetime) as usize,
                 edca_tx_parameters.backoff_slots,
                 edca_tx_parameters.aifsn,
             );
+            // The TXQ state is passed as defaults; `TxqState`/`HtState` are
+            // the extension point for supplying it.
+            let txq = TxqState::default();
             ll_driver.set_plcp0(
                 queue,
                 dma_descriptor,
                 mac_parameters.wait_for_ack,
                 rts_enabled,
+                txq,
             );
             ll_driver.set_plcp1(
                 queue,
@@ -797,8 +1033,12 @@ mod private {
                 dma_descriptor.len(),
                 interface,
                 mac_parameters.key_slot_index,
+                txq,
             );
-            ll_driver.set_plcp2(queue);
+            // PLCP2 TXOP fields come from queue words `[queue+28]`/
+            // `[queue+29]`. Their meaning is
+            // unconfirmed, so no value is invented here.
+            ll_driver.set_plcp2(queue, txq, None);
             ll_driver.set_duration(queue, extracted_parameters.duration);
 
             if let TxPhyRate::Ht(ht_rate) = rate {
@@ -807,6 +1047,8 @@ mod private {
                     ht_rate.mcs_index(),
                     ht_rate.short_gi(),
                     dma_descriptor.len(),
+                    txq,
+                    HtState::default(),
                 );
             }
         }
@@ -825,9 +1067,20 @@ mod private {
             let ll_driver = unsafe { self.ll_driver_ref() };
             let hardware_tx_result_signal = &HARDWARE_TX_RESULT_SIGNALS[queue.hardware_slot()];
 
+            #[cfg(feature = "esp32s3")]
+            let fallible_params = if queue == HardwareTxQueue::Beacon {
+                Err(TxError::BeaconCompletionUnsupported)
+            } else {
+                fallible_params
+            };
+
             // This will reset the slot, once the drop guard goes out of scope, or the future is
             // dropped.
             let tx_done_wait_drop_guard = DropGuard::new(move || {
+                #[cfg(feature = "esp32s3")]
+                if queue == HardwareTxQueue::Beacon {
+                    return;
+                }
                 ll_driver.tx_done(queue);
                 hardware_tx_result_signal.reset();
             });
@@ -882,13 +1135,7 @@ mod private {
             mac_parameters: &TxMacParameters,
             mpdu_buf: &mut [u8],
         ) -> Result<ExtractedParameters, TxError> {
-            let Some(duration) = mpdu_buf
-                .get(2..4)
-                .map(|bytes| u16::from_le_bytes(bytes.try_into().unwrap()))
-            else {
-                return Err(TxError::BufferTooShort);
-            };
-            let is_unicast = mpdu_buf[4] & 1 == 0;
+            let (duration, is_unicast) = tx_frame_header_params(mpdu_buf)?;
 
             if mac_parameters.override_seq_num {
                 let seq_num = CURRENT_SEQUENCE_NUMBER.fetch_add(1, Ordering::Relaxed);
@@ -940,17 +1187,14 @@ mod private {
                 .edca_parameters
                 .aifsn
                 .unwrap_or(queue.default_aifsn()) as usize;
-            let backoff_slots = if let HardwareTxQueue::Edcaf(edca_ac) = queue {
-                EdcaContentionState::new(
-                    mac_parameters
-                        .edca_parameters
-                        .contention_window_exponent_range
-                        .clone()
-                        .unwrap_or(edca_ac.default_cw_exponent_range()),
-                )
-                .map(|contention_state| contention_state.random_backoff_slot_count())
-            } else {
-                Some(1)
+            let is_long_frame = classify_long_frame(
+                mac_parameters.tx_desc_length_fields,
+                mac_parameters.edca_parameters.rts_threshold,
+            );
+            let backoff_slots = match queue {
+                HardwareTxQueue::Edcaf(_) => edca_contention_state(mac_parameters, queue)
+                    .map(|contention_state| backoff_slot_count(&contention_state, is_long_frame)),
+                _ => Some(1),
             };
             let duration_and_backoff_slots = backoff_slots
                 .ok_or(TxError::InvalidEdcaParameters)
@@ -961,6 +1205,7 @@ mod private {
                             EdcaTxParameters {
                                 aifsn,
                                 backoff_slots,
+                                msdu_remaining_lifetime: mac_parameters.msdu_remaining_lifetime,
                             },
                         )
                     })
@@ -997,17 +1242,12 @@ mod private {
             // succeeds, we return.
             let mut last_res = Ok::<u8, TxError>(0);
 
-            let mut edca_contention_state = if let HardwareTxQueue::Edcaf(edca_ac) = queue {
-                EdcaContentionState::new(
-                    mac_parameters
-                        .edca_parameters
-                        .contention_window_exponent_range
-                        .clone()
-                        .unwrap_or(edca_ac.default_cw_exponent_range()),
-                )
-            } else {
-                None
-            };
+            let mut edca_contention_state = edca_contention_state(mac_parameters, queue);
+
+            let is_long_frame = classify_long_frame(
+                mac_parameters.tx_desc_length_fields,
+                mac_parameters.edca_parameters.rts_threshold,
+            );
 
             let aifsn = mac_parameters
                 .edca_parameters
@@ -1020,7 +1260,7 @@ mod private {
             {
                 let backoff_slots = edca_contention_state
                     .as_ref()
-                    .map(EdcaContentionState::random_backoff_slot_count)
+                    .map(|contention_state| backoff_slot_count(contention_state, is_long_frame))
                     .unwrap_or(1);
                 // The transmission will already be started, before the first poll, which ensures
                 // that TX happens almost in real time.
@@ -1036,20 +1276,48 @@ mod private {
                             EdcaTxParameters {
                                 aifsn,
                                 backoff_slots,
+                                msdu_remaining_lifetime: mac_parameters.msdu_remaining_lifetime,
                             },
                         )),
                     )
                     .await
                     .map(|_| i as u8);
                 match last_res {
-                    Ok(_) => break,
+                    Ok(_) => {
+                        if let Some(ref mut contention_state) = edca_contention_state {
+                            // Successful TX always sets CW = CWmin
+                            // ([8]=[9]) and then clears SRC for short frames
+                            // or LRC for long frames (`lmacIsLongFrame`). The
+                            // frame class is only known when the caller
+                            // supplied the descriptor length fields and the
+                            // RTS threshold; otherwise the short-frame
+                            // branch is used. The contention state is created
+                            // fresh for each `transmit_with_retry` call and is
+                            // not persisted, so this reset has no effect across
+                            // calls.
+                            contention_state.reset_success(is_long_frame.unwrap_or(false));
+                        }
+                        break;
+                    }
+                    #[cfg(feature = "esp32s3")]
+                    Err(TxError::BeaconCompletionUnsupported) => break,
                     Err(TxError::MacProtocol(MacProtocolError::AckTimeout)) => {
                         // Set the retry bit.
                         mpdu_buf[1] |= bit!(3);
                         if let Some(ref mut contention_state) = edca_contention_state {
-                            trace!("Incremented LRC");
-                            contention_state.increment_lrc();
+                            // The ACK-timeout path branches on TX
+                            // descriptor bit 8: bit set -> long branch:
+                            // `[8]=[9]`, `[11]=a3` on ESP32 (nonzero `a3`
+                            // takes the log/self-loop path), `[11]=0` on S3,
+                            // then the long-retry path (LRC++/CW
+                            // advance from CWmin); bit clear ->
+                            // short-retry-fail (`[11]=0`). This driver always
+                            // applies the long branch; the short branch is
+                            // not modelled and the semantics of descriptor
+                            // bit 8 are unproven.
+                            trace!("Reset SRC, incremented LRC");
                             contention_state.reset_src();
+                            contention_state.increment_lrc();
                         }
                     }
                     Err(TxError::MacProtocol(_)) => {
@@ -1069,32 +1337,41 @@ mod private {
             last_res
         }
     }
-    // Yeah this is a little weird, I know.
     impl HasLowLevelDriver for LowLevelDriver {
         unsafe fn ll_driver_ref(&self) -> &LowLevelDriver {
             self
         }
     }
     impl AsyncTransmitExt for LowLevelDriver {}
+
 }
 fn is_rx_frame_valid(dma_descriptor: &mut DmaDescriptor) -> bool {
-    // Just to be safe.
-    let length_valid = RX_BUFFER_SIZE >= dma_descriptor.len();
-    // Sometimes the received buffer is length zero, so we check that there's room for the RX header.
-    let has_phy_header = dma_descriptor.len() >= BorrowedBuffer::RX_CONTROL_HEADER_LENGTH;
+    let len = dma_descriptor.len();
+    let header_len = BorrowedBuffer::RX_CONTROL_HEADER_LENGTH;
+    if !(header_len..=RX_BUFFER_SIZE).contains(&len) {
+        return false;
+    }
 
-    // SAFETY: We validated, that the length can't be larger, than the pre allocated size for the buffer.
-    let buffer =
-        unsafe { core::slice::from_raw_parts(dma_descriptor.buffer, dma_descriptor.len()) };
-
-    let field_0x18 = u32::from_le_bytes(buffer[24..28].try_into().unwrap()) as usize;
-    // NOTE: These names are a lot more on the side of guesses, than other names here.
-    let l_sig_len = field_0x18 & 0xfff;
-    let ht_sig_len = (field_0x18 >> 0xc) & 0xfff;
-
-    let length_fields_valid = l_sig_len < dma_descriptor.len() && ht_sig_len < dma_descriptor.len();
-
-    length_valid && has_phy_header && length_fields_valid
+    // SAFETY: len is within the allocated RX buffer.
+    let buffer = unsafe { core::slice::from_raw_parts(dma_descriptor.buffer, len) };
+    cfg_select! {
+        feature = "esp32s3" => {
+            // The RX success path reads the frame's SIG length
+            // from bits 0..11 of the word at byte 44.
+            let sig_len = usize::from(u16::from_le_bytes(buffer[44..46].try_into().unwrap()) & 0xfff);
+            let padded_mpdu_len = len - header_len;
+            // The MPDU must include at least one word. SIG length counts
+            // the trailer that the DMA omits (see BorrowedBuffer).
+            padded_mpdu_len >= 4 && (padded_mpdu_len..=len).contains(&sig_len)
+        }
+        _ => {
+            let field_0x18 = u32::from_le_bytes(buffer[24..28].try_into().unwrap()) as usize;
+            // NOTE: The names of these fields are guesses.
+            let l_sig_len = field_0x18 & 0xfff;
+            let ht_sig_len = (field_0x18 >> 0xc) & 0xfff;
+            l_sig_len < len && ht_sig_len < len
+        }
+    }
 }
 /// A trait implemented by structs, that allow asynchronously receiving frames.
 pub trait AsyncReceive<'res>: HasDmaList<'res> {
@@ -1145,9 +1422,8 @@ pub trait AsyncReceive<'res>: HasDmaList<'res> {
     ///
     /// If you call this with `false`, RX will be paused, until you call this again with `true`.
     ///
-    /// DEVELOPER'S NOTE: I'm 99% sure, that resuming RX this way should work just fine, even if
-    /// the RX DMA list was completely empty when pausing RX. My tests seem to confirm that, but if
-    /// you see any weird behavior, please open an issue.
+    /// Resuming RX is expected to work even if the RX DMA list was completely
+    /// empty when RX was paused.
     fn set_rx_status(&mut self, enabled: bool) {
         unsafe {
             LowLevelDriver::set_rx_enable(enabled);
@@ -1170,6 +1446,16 @@ impl<'res> HasDmaList<'res> for AsyncRxEndpoint<'res> {
     }
 }
 impl<'res> AsyncReceive<'res> for AsyncRxEndpoint<'res> {}
+
+// Compile-time check: with a cross-executor mutex, the `receive()` future of the RX
+// endpoint is `Send`, so it can be awaited from an interrupt executor on another thread.
+// (`NoopRawMutex` is single-executor only and not `Sync`, hence the feature gate.)
+#[cfg(feature = "critical_section")]
+#[allow(dead_code)]
+fn assert_receive_future_send(endpoint: &mut AsyncRxEndpoint<'static>) {
+    fn assert_send<T: Send>(_: T) {}
+    assert_send(endpoint.receive());
+}
 
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1211,9 +1497,13 @@ pub struct WiFi<'res> {
 }
 impl<'res> WiFi<'res> {
     /// Initialize the WiFi peripheral.
+    ///
+    /// `wifi_resources` must be pinned in place until it is dropped: the driver keeps
+    /// pointers into the resources. [WiFiResources] is `!Unpin`, so the `Pin` cannot be
+    /// unwrapped by safe code.
     pub fn new<const BUFFER_COUNT: usize>(
         wifi: WIFI<'res>,
-        wifi_resources: &'res mut WiFiResources<BUFFER_COUNT>,
+        wifi_resources: Pin<&'res mut WiFiResources<BUFFER_COUNT>>,
     ) -> Self {
         trace!("Initializing WiFi.");
         let ll_driver = LowLevelDriver::new(wifi);
@@ -1223,6 +1513,8 @@ impl<'res> WiFi<'res> {
         #[cfg(pwr_interrupt_present)]
         ll_driver.configure_interrupt(WiFiInterrupt::Pwr, pwr_handler);
 
+        // SAFETY: `wifi_resources` is pinned, and the `WIFI` token makes this the only
+        // driver instance for the peripheral.
         let (dma_list, ll_driver, tx_dma_descriptors) = unsafe { wifi_resources.init(ll_driver) };
 
         let mut temp = Self {
@@ -1272,8 +1564,8 @@ impl<'res> WiFi<'res> {
     /// Returns the amount of retries.
     ///
     /// The buffer doesn't need to have room for an FCS, even though the hardware requires this.
-    /// This limitation is bypassed, by just adding 4 to the length passed to the hardware, since
-    /// we're 99% sure, the hardware never reads those bytes.
+    /// This limitation is bypassed by adding 4 to the length passed to the hardware; this relies
+    /// on the hardware not reading those bytes.
     /// The reason a mutable reference is required, is because for retransmissions, we need to set
     /// an extra bit in the FCS flags and may have to override the sequence number. This also
     /// means, that the buffer will be different afterwards.
@@ -1281,6 +1573,11 @@ impl<'res> WiFi<'res> {
     /// You must set a [TxErrorBehaviour], so the driver knows what to do in case of a TX error.
     /// The advantage of using this instead of bit banging a higher layer fix is, that we don't
     /// have to reacquire a TX slot every time TX fails.
+    ///
+    /// The buffer must hold at least 5 bytes (frame control, duration and
+    /// the first address byte); with
+    /// [TxMacParameters::override_seq_num] it must hold 24 bytes. Shorter
+    /// buffers fail with [TxError::BufferTooShort] instead of panicking.
     pub fn transmit<'a>(
         &'a mut self,
         interface: usize,
@@ -1310,6 +1607,9 @@ impl<'res> WiFi<'res> {
     /// frame is essentially constant (except for very minor variations, with different TX
     /// parameters).
     ///
+    /// Buffer length contract as in [Self::transmit]: shorter than 5 bytes
+    /// (24 with sequence-number override) fails with
+    /// [TxError::BufferTooShort] instead of panicking.
     pub fn transmit_oneshot<'a>(
         &'a mut self,
         interface: usize,
@@ -1337,7 +1637,7 @@ impl<'res> WiFi<'res> {
     }
     /// Specifiy whether the BSSID is checked or not.
     ///
-    /// This is used to control a special behaviour of the hardware. If the RA filter is enabled,
+    /// This controls a special behaviour of the hardware. If the RA filter is enabled,
     /// but the BSSID is disabled, it will assume that `BSSID == RA`. However setting this to
     /// `false` will stop this behaviour.
     pub fn set_filter_bssid_check(

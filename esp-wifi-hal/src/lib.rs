@@ -1,51 +1,19 @@
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
+#![cfg_attr(target_arch = "xtensa", allow(unused_features))]
 //! # `esp-wifi-hal`
-//! This is an experimental driver for the Wi-Fi peripheral on ESP32-series chips.
-//! Currently we support both the plain ESP32 and the ESP32-S2.
-//! ## Hardware overview
-//! This chapter will give a short overview of the structure of the Wi-Fi MAC peripheral.
+//! An experimental driver for the Wi-Fi peripheral on ESP32-series chips.
+//! The plain ESP32 and the ESP32-S2 are supported; the ESP32-S3 port is
+//! experimental.
 //!
-//! ### Receive (RX)
-//! Receiving frames is fairly simple. We pass the hardware a pointer to a DMA descriptor, which
-//! then points to the next descriptor and so on. We call this the RX DMA list.
+//! Receiving uses a DMA descriptor list: the hardware fills descriptors and
+//! raises an interrupt, [`prelude::AsyncReceive::receive`] waits for a valid
+//! frame and returns a [`prelude::BorrowedBuffer`], which is re-appended to the
+//! list when dropped. Transmitting uses five hardware TX slots; a queue
+//! assigns a slot, the driver programs the descriptor and rate parameters and
+//! waits for a completion interrupt.
 //!
-//! Inside the driver, we initialize this list and pass it to the hardware. When an interrupt is
-//! received and the status code indicates, that a frame was received, we internally increase the
-//! number of frames, that are currently waiting in the RX queue. Internally, [prelude::AsyncReceive::receive]
-//! asynchronously waits for a frame to be received and takes the first descriptor out of the list.
-//! For unknown reasons, sometimes these frames can be empty, so we loop and wait for a valid frame
-//! to be received. That DMA descriptor is then wrapped into a [prelude::BorrowedBuffer], which is then
-//! returned. Once that [prelude::BorrowedBuffer] is dropped, it will automatically be appended to the end
-//! of the DMA list.
-//!
-//! ### Transmit (TX)
-//! Transmitting frames also makes use of DMA descriptors, but in a slightly different way. There
-//! are five hardware transmission slots, which consist of a number of registers, that are repeated
-//! five times. The slot a frame is transmitted on is assigned through a queue, which allows
-//! asynchronously waiting for a slot to become available. Once a slot has been acquired, we pin a
-//! DMA descriptor onto the stack and write it's address to a register. Other parameters, like data
-//! rate, encryption key ID, HT-SIG field etc., are also written to registers for that TX slot.
-//! Another bunch of parameters indicate, if we should wait for an ACK to be received. Once all
-//! parameters are set, we set two bits, that mark the slot as valid an ready for tranmission. We
-//! then wait for an interrupt to arrive, which indicates the transmission to have ended in one of
-//! three states: Complete, Timeout, Collision. We do not know what the collision state means, but
-//! we can handle it anyways.
-//!
-//! ### Filtering
-//! The central element of the MAC are the MAC address filters. They aren't only relevant for RX,
-//! but also for TX, Cryptography, TSF etc.
-//! Depending on the chip, there are either three or four of these filters.
-//! Each of these filters can filter for receiver address (RA) and BSSID.
-//! This means, that the hardware can filter out and ACK frames for four different RAs and BSSIDs
-//! at the same time. We call each of these filters a virtual interface (VIF), since they
-//! technically allow us to run these interfaces independently of each other, but don't exist as
-//! separate RX chains in hardware.
-//! During TX it's also possible to specify which VIF the tranmssion is for, so that the hardware
-//! can wait for an ACK to the RA associated with that interface.
-//!
-//! The way this MAC filtering works is relatively complicated and not fully understood yet. On
-//! some chips (including the ESP32 and ESP32-S2), it's possible to specify an address mask,
-//! which indicates the bits, that should be taken in to account. There are also bits, that make
-//! certain types of frames pass the filter, which we call the scanning mode.
+//! MAC address filters (virtual interfaces) handle RX filtering, TX
+//! acknowledgement matching, cryptography and TSF.
 
 #![no_std]
 #![allow(unexpected_cfgs)]
@@ -67,6 +35,15 @@ pub mod crypto;
 mod dma_list;
 mod ffi;
 pub mod ll;
+mod mac_init;
+mod mac_init_rxbuf;
+mod mac_init_txrx;
+/// Open PHY adapter (`open-phy`): `enable_phy()`/guard seam over `esp-phy-open`.
+#[cfg(feature = "open-phy")]
+pub mod phy_adapter;
+mod rx_ring;
+/// Sniffer/promiscuous-mode MAC register slice (ESP32-S3).
+pub mod sniffer;
 /// Support structures for data rates.
 pub use esp_wifi_rates as rates;
 mod sync;
@@ -81,10 +58,30 @@ cfg_select! {
         use esp32s2 as esp_pac;
         use esp_wifi_sys_esp32s2 as esp_wifi_sys;
     }
+    feature = "esp32s3" => {
+        use esp32s3 as esp_pac;
+        use esp_wifi_sys_esp32s3 as esp_wifi_sys;
+    }
     _ => {
         compile_error!("Adjust this for a new chip.");
     }
 }
+
+// Exactly one PHY provider. `vendor-phy` is the default and uses esp-phy;
+// `open-phy` is the open alternative.
+#[cfg(all(feature = "vendor-phy", feature = "open-phy"))]
+compile_error!("features `vendor-phy` and `open-phy` are mutually exclusive");
+#[cfg(not(any(feature = "vendor-phy", feature = "open-phy")))]
+compile_error!("select exactly one PHY provider: `vendor-phy` (default) or `open-phy`");
+// `libpp-stub` pulls in `esp-phy-open` and its Rust `hal_init` calls
+// `esp_phy_open::all::phy_disable_low_rate()`. Combining it with
+// `vendor-phy` would mix two PHY providers in one image with no defined
+// symbol-resolution winner, so the combination is rejected.
+// `libpp-stub` requires `open-phy` (which also implies `esp32s3`).
+#[cfg(all(feature = "vendor-phy", feature = "libpp-stub"))]
+compile_error!(
+    "features `vendor-phy` and `libpp-stub` are mutually exclusive: `libpp-stub` requires `open-phy`"
+);
 
 cfg_select! {
     feature = "critical_section" => {

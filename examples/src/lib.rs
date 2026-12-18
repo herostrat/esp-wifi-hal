@@ -1,6 +1,8 @@
 //! Test parameters for the individual examples.
 #![no_std]
 
+use core::pin::Pin;
+
 use esp_hal::{
     interrupt::software::SoftwareInterruptControl,
     peripherals::{Peripherals, SW_INTERRUPT, TIMG0, WIFI},
@@ -84,7 +86,10 @@ pub fn embassy_init(timg0: TIMG0<'static>, sw_interrupt: SW_INTERRUPT<'static>) 
 }
 pub fn wifi_init<'a>(wifi: WIFI<'a>) -> WiFi<'a> {
     static WIFI_RESOURCES: StaticCell<WiFiResources<10>> = StaticCell::new();
-    WiFi::new(wifi, WIFI_RESOURCES.init(WiFiResources::new()))
+    let wifi_resources = WIFI_RESOURCES.init(WiFiResources::new());
+    // SAFETY: `WIFI_RESOURCES` is a static, so the resources have a stable address for the
+    // rest of the program and can never be moved again.
+    WiFi::new(wifi, unsafe { Pin::static_mut(wifi_resources) })
 }
 
 #[macro_export]

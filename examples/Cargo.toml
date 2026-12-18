@@ -60,3 +60,12 @@ incremental = false
 lto = 'fat'
 opt-level = 's'
 overflow-checks = false
+
+[patch.crates-io]
+# Use the esp-hal submodule and its sibling crates.
+esp-hal = { path = "../../esp-hal/esp-hal" }
+esp-hal-procmacros = { path = "../../esp-hal/esp-hal-procmacros" }
+esp-config = { path = "../../esp-hal/esp-config" }
+esp-metadata-generated = { path = "../../esp-hal/esp-metadata-generated" }
+esp-rom-sys = { path = "../../esp-hal/esp-rom-sys" }
+esp-sync = { path = "../../esp-hal/esp-sync" }

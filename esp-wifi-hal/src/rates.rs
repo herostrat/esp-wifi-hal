@@ -19,7 +19,9 @@ impl<D: RateDirection> PhyRate<D> {
         match self {
             Self::HrDsss(hr_dsss) => hr_dsss.rate + 4 * (hr_dsss.short_preamble as u8),
             Self::Ofdm(ofdm) => *ofdm as u8,
-            Self::Ht(ht) => 0x10 + ht.mcs_index * (1 + ht.short_gi as u8),
+            // Rate code 0x10..0x1f: bits 0..2 are the MCS index, bit 3 is short GI.
+            // MCS = `rate & 7`, SGI = `rate > 0x17`.
+            Self::Ht(ht) => 0x10 + (ht.mcs_index & 0x7) + 8 * (ht.short_gi as u8),
         }
     }
 }
@@ -98,11 +100,11 @@ pub trait Rate {
     fn bandwidth(&self) -> usize;
     /// The constellation used by the rate.
     ///
-    /// You can use this to query the number of coded bits per symbol per subcarrier.
+    /// Returns the number of coded bits per symbol per subcarrier.
     fn constellation(&self) -> Constellation;
     /// Data rate in bits per second.
     ///
-    /// Rational numbers are used to prevent unexpected rounding behaviour.
+    /// Rational numbers avoid unexpected rounding behaviour.
     fn data_rate(&self) -> Ratio<usize>;
 }
 
@@ -329,9 +331,9 @@ impl<D: RateDirection> HtRate<D> {
     ///
     /// `cbw40` indicates if the transmission uses 40 MHz. This is currently ignored during TX.
     ///
-    /// NOTE: While there are more MCS indices, they only differ in number of spatial streams,
-    /// bandwidth and unequal modulation (god knows whoever implemented that), and the only
-    /// configuration supported by the ESP32 for TX is one spatial stream with equal modulation.
+    /// NOTE: Higher MCS indices differ in number of spatial streams, bandwidth and unequal
+    /// modulation. The only configuration supported by the ESP32 for TX is one spatial stream
+    /// with equal modulation.
     pub const fn new(mcs_index: u8, short_gi: bool, cbw40: bool) -> Option<Self> {
         if mcs_index <= D::MAX_HT_RATE {
             Some(Self {
@@ -459,3 +461,4 @@ impl<D: RateDirection> OfdmBasedRate for HtRate<D> {
         if self.short_gi { 400 } else { 800 }
     }
 }
+
