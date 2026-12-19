@@ -39,7 +39,7 @@ use macro_bits::{bit, check_bit};
 #[cfg(not(feature = "esp32s3"))]
 use crate::ffi::{disable_wifi_agc, enable_wifi_agc};
 use crate::{
-    esp_pac::{Interrupt as PacInterrupt, WIFI, wifi::crypto_key_slot::KEY_VALUE},
+    esp_pac::{Interrupt as PacInterrupt, WIFI},
     ffi::{hal_init, tx_pwctrl_background},
     rates::TxPhyRate,
 };
@@ -2124,7 +2124,7 @@ impl LowLevelDriver {
         // Effectively zeroes the entire slot.
         key_slot.addr_low().reset();
         key_slot.addr_high().reset();
-        key_slot.key_value_iter().for_each(KEY_VALUE::reset);
+        key_slot.key_value_iter().for_each(|key| key.reset());
     }
     /// Set the crypto parameters for an interface.
     ///

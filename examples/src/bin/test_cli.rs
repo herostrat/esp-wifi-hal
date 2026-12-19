@@ -492,7 +492,9 @@ fn m_mod<'a>(uart0_tx: &mut impl embedded_io::Write, mut args: impl Iterator<Ite
             let _ = writeln!(uart0_tx, "Misaligned offset.");
             return;
         }
-        unsafe { esp_hal::peripherals::WIFI::PTR.byte_add(offset) as *mut u32 }
+        let wifi = unsafe { LowLevelDriver::regs() };
+        let base = &*wifi as *const _ as *mut u8;
+        unsafe { base.byte_add(offset) as *mut u32 }
     } else {
         let Ok(address) = usize::from_str_radix(offset_or_address, 16) else {
             let _ = writeln!(uart0_tx, "Invalid address.");
@@ -601,7 +603,7 @@ async fn main(_spawner: Spawner) {
     heap_allocator!(size: 32 * 1024);
 
     let peripherals = common_init();
-    embassy_init(peripherals.TIMG0, peripherals.SW_INTERRUPT);
+    embassy_init(peripherals.TIMG0);
     let mut wifi = wifi_init(peripherals.WIFI);
 
     #[cfg(feature = "esp32")]
